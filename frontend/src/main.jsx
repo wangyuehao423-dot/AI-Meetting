@@ -50,7 +50,9 @@ const request = async (url, options = {}) => {
       throw new Error(message);
     }
     // 新增结束
-    throw new Error(message || `HTTP ${response.status}`);
+    const error = new Error(message || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
   return body ? JSON.parse(body) : null;
 };
@@ -115,12 +117,39 @@ function App() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [secondsLeft, setSecondsLeft] = useState(300);
+  const timerKey = `${session?.sessionId || ''}:${question?.id || ''}:${followUp?.id || followUp?.content || 'question'}`;
+  const timerKeyRef = useRef(timerKey);
   // 面试 WebSocket 的 ref：会话开始时建立，页面卸载或会话切换时关闭。
   const socketRef = useRef(null);
   const requestIdRef = useRef(null);
 
   const userId = user?.userId;
   const currentAnswer = useMemo(() => answer.trim(), [answer]);
+
+  useEffect(() => {
+    if (screen !== 'ANSWERING' || !question) return undefined;
+    if (timerKeyRef.current !== timerKey) {
+      timerKeyRef.current = timerKey;
+      setSecondsLeft(300);
+    }
+    const timer = window.setInterval(() => {
+      setSecondsLeft(value => {
+        if (value <= 1) {
+          window.clearInterval(timer);
+          return 0;
+        }
+        return value - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [screen, timerKey, question]);
+
+  useEffect(() => {
+    if (screen === 'ANSWERING' && secondsLeft === 0 && !submitting) {
+      submit(true);
+    }
+  }, [secondsLeft, screen, submitting]);
 
   useEffect(() => {
     if (!user) return;
@@ -152,6 +181,7 @@ function App() {
     try {
       await action();
     } catch (caught) {
+      setNotice('');
       setError(caught.message || '请求失败，请稍后重试');
     } finally {
       setBusy(false);
@@ -213,6 +243,7 @@ function App() {
     });
     setSession(value);
     setScreen('ANSWERING');
+    setNotice('正在准备第一道题，请稍候…');
     // 启动面试：状态机 INIT → ...，同时异步准备第一题。
     await request(`/api/interviews/${value.sessionId}/start`, {
       method: 'POST'
@@ -220,7 +251,7 @@ function App() {
     // 取第一题：后端只有 POST .../questions 这个入口（没有 GET .../questions/current）。
     // 从这里开始是修改的：用 takeQuestion 统一取题——异步首题可能尚未落库，
     // takeQuestion 会等待就绪并校验 ACTIVE，避免一次性请求撞上 500 直接报错。
-    const first = await takeQuestion(value.sessionId);
+    const first = await takeQuestion(value.sessionId, false);
     setQuestion(first);
     // 新增：开始一场新面试时清掉上一场残留的追问，否则第一题会被上一场的追问盖住。
     setFollowUp(null);
@@ -427,7 +458,7 @@ function App() {
   // status 非 ACTIVE 的中间态题。之前两个取题点都只调一次 request，撞上 500 就
   // 直接把错误抛给用户，红色报错卡在答题页。这里统一做"有限次重取 + 校验 ACTIVE"：
   // 失败或不就绪就等 1.5 秒再来一次，直到拿到一道可答的 ACTIVE 题，或超时明确报错。
-  const takeQuestion = async sessionId => {
+  const takeQuestion = async (sessionId, afterSubmit = false) => {
     // 按「总时长」等，最多 150 秒，而不是按次数。
     // 后端取题接口在评分/追问未闭环时会先等一小会儿再回 409（现在是 20 秒内就回），
     // 所以单次请求本身也可能占用十几秒——用固定次数会算不准总时长。
@@ -443,8 +474,16 @@ function App() {
           method: 'POST'
         });
       } catch (error) {
-        // 后端在"还没就绪"时会回 409/500 作为可重试信号，这里吞掉后继续等，
-        // 不把可恢复的生成中态当成失败直接展示给用户。
+        // 409/5xx 表示异步生成尚未就绪，可以重试。鉴权和上游配置错误必须立即显示。
+        if (
+          error.status === 401
+          || error.status === 403
+          || error.message?.toLowerCase().includes('invalid_api_key')
+          || error.message?.toLowerCase().includes('invalid api key')
+          || (error.status !== 409 && (error.status < 500 || error.status >= 600))
+        ) {
+          throw error;
+        }
       }
       // 只有 ACTIVE 的题才可作答：预生成题和中间态都不能展示。
       if (next && next.id && next.status === 'ACTIVE') {
@@ -453,8 +492,10 @@ function App() {
       }
       round += 1;
       // 让等待是"看得见"的：否则界面只剩一个转圈按钮，几十秒过去像卡死。
-      if (round === 1) {
+      if (round === 1 && afterSubmit) {
         setNotice('已提交，正在评分并生成下一题，通常 5~30 秒，请稍候…');
+      } else if (round === 1) {
+        setNotice('正在准备第一道题，请稍候…');
       }
       await new Promise(resolve => setTimeout(resolve, 1500));
     }
@@ -462,13 +503,14 @@ function App() {
   };
   // 新增结束
 
-  const submit = () => {
+  const submit = (timedOut = false) => {
     if (submitting) return;
     setSubmitting(true);
+    const didTimeOut = timedOut === true;
 
     return run(async () => {
-    if (!currentAnswer || !question || !session) {
-      throw new Error('请输入答案后再提交');
+    if (!question || !session) {
+      throw new Error('当前题目尚未准备好');
     }
     const requestId = requestIdRef.current || idForRequest();
     requestIdRef.current = requestId;
@@ -489,7 +531,8 @@ function App() {
         requestId,
         answer: currentAnswer,
         // 新增：追问作答标记，由上面的 isFollowUp 决定。
-        followUp: isFollowUp
+        followUp: isFollowUp,
+        timedOut: didTimeOut
       })
     });
     requestIdRef.current = null;
@@ -519,6 +562,7 @@ function App() {
       // question 保持不变（追问的 questionId 就是原题的 questionId）。
       if (pending && pending.content) {
         setFollowUp(pending);
+        setSecondsLeft(300);
         setNotice('这道题还有一次追问，请继续作答。');
         return;
       }
@@ -529,8 +573,9 @@ function App() {
     // 状态已推进：这时候才去取下一题（后端只有 POST .../questions）。
     // 从这里开始是修改的：改用统一的 takeQuestion——后端出下一题可能碰 singleflight
     // 可重试超时(500)或短暂未 ACTIVE，takeQuestion 会重取到就绪，替代原来的一次性 request。
-    const next = await takeQuestion(session.sessionId);
+    const next = await takeQuestion(session.sessionId, true);
     setQuestion(next);
+    setSecondsLeft(300);
     setNotice('答案已提交，已进入下一题。');
     // 修改结束
     }).finally(() => {
@@ -631,14 +676,16 @@ function App() {
                     所以它不在 question 里，而是单独查出来放在 followUp 里。
                     followUp 非空时整块替换成追问内容，提交时带上 followUp=true。 */}
                 <div className="question-meta"><span>{followUp ? 'FOLLOW-UP' : `QUESTION ${question?.index || 1}`}</span><span>{followUp ? (followUp.level || '追问') : (question?.category || position?.name || '综合面试')}</span></div>
+                {question && <div className={`question-timer ${secondsLeft <= 30 ? 'urgent' : ''}`} aria-live="polite">{Math.floor(secondsLeft / 60)}:{String(secondsLeft % 60).padStart(2, '0')}</div>}
                 <h2>{followUp ? followUp.content : (question?.content || question?.question || '正在加载题目...')}</h2>
                 {/* 修改结束 */}
                 <textarea
                   value={answer}
                   onChange={event => setAnswer(event.target.value)}
                   placeholder="输入你的回答，尽量结合具体项目和结果..."
+                  disabled={!question || submitting}
                 />
-                <div className="answer-actions"><button className="primary-button" disabled={submitting} onClick={submit}>{submitting ? '提交中...' : '提交答案'} <span>→</span></button></div>
+                <div className="answer-actions"><button className="primary-button" disabled={!question || submitting} onClick={() => submit(false)}>{submitting ? '提交中...' : '提交答案'} <span>→</span></button></div>
                 <button className="finish-button" onClick={finishInterview}>结束面试并查看报告</button>
               </section>
             )}
@@ -683,7 +730,7 @@ h1, h2, p { margin-top: 0; } h1 { margin-bottom: 10px; font-size: clamp(28px, 4v
 .content { width: min(100%, 1050px); padding: 55px 6vw 80px; } .page-heading { display: flex; justify-content: space-between; align-items: start; gap: 24px; margin-bottom: 42px; } .status-chip { display: flex; align-items: center; gap: 8px; padding: 8px 11px; color: #377560; background: #e7f3ed; font-size: 12px; font-weight: 700; } .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #38a878; }
 .setup-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px; } .section-block, .interview-panel, .report-panel { background: #fff; border: 1px solid #d9e3e0; padding: 30px; } .section-title { display: flex; gap: 15px; align-items: flex-start; margin-bottom: 25px; } .number { color: #1c6b5a; font-size: 12px; font-weight: 900; } .position-list { display: grid; gap: 10px; } .position-option { display: flex; justify-content: space-between; gap: 14px; width: 100%; padding: 15px; border: 1px solid #dce6e3; background: #fff; color: #17212b; text-align: left; } .position-option.selected { border-color: #1c6b5a; background: #f1f8f5; } .position-option strong, .position-option small { display: block; } .position-option small, .resume-status small { margin-top: 5px; color: #7c8b8e; font-size: 12px; } .radio { width: 17px; height: 17px; flex: 0 0 auto; border: 2px solid #b6c8c4; border-radius: 50%; } .selected .radio { border: 5px solid #1c6b5a; }
 .upload-box { min-height: 190px; display: grid; align-content: center; justify-items: center; gap: 10px; padding: 24px; border: 1px dashed #9ebdb5; background: #f7fbfa; text-align: center; cursor: pointer; } .upload-box input { display: none; } .upload-icon { display: grid; place-items: center; width: 36px; height: 36px; background: #dceee8; color: #1c6b5a; font-size: 22px; } .upload-box small { color: #81908e; font-weight: 400; } .resume-status { display: flex; align-items: center; gap: 12px; margin-top: 15px; padding: 13px; background: #edf7f2; } .check { color: #16815a; font-size: 20px; } .resume-status strong, .resume-status small { display: block; }
-.question-meta { display: flex; justify-content: space-between; color: #1c6b5a; font-size: 12px; font-weight: 800; letter-spacing: 1px; } .interview-panel h2 { max-width: 760px; margin: 38px 0 24px; font-size: clamp(24px, 4vw, 36px); line-height: 1.4; } .answer-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 16px; } .finish-button { display: block; margin: 30px auto 0; padding: 4px; border: 0; background: transparent; color: #7c8b8e; font-size: 13px; }
+.question-meta { display: flex; justify-content: space-between; color: #1c6b5a; font-size: 12px; font-weight: 800; letter-spacing: 1px; } .question-timer { margin-top: 12px; color: #1c6b5a; font-family: 'IBM Plex Mono', monospace; font-size: 22px; font-weight: 700; } .question-timer.urgent { color: #c44b3d; } .interview-panel h2 { max-width: 760px; margin: 38px 0 24px; font-size: clamp(24px, 4vw, 36px); line-height: 1.4; } .answer-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 16px; } .finish-button { display: block; margin: 30px auto 0; padding: 4px; border: 0; background: transparent; color: #7c8b8e; font-size: 13px; }
 .report-header { display: flex; align-items: start; justify-content: space-between; gap: 16px; border-bottom: 1px solid #e0e8e6; padding-bottom: 25px; margin-bottom: 25px; } .report-document { line-height: 1.8; color: #35454a; } .report-document h1, .report-document h2, .report-document h3 { color: #17212b; margin-top: 28px; } .report-document p { margin-bottom: 14px; } .report-document li { margin: 5px 0; } .report-document code { padding: 2px 5px; background: #edf2f1; } .empty-state { display: grid; place-items: center; gap: 15px; min-height: 250px; color: #718087; } .loader { width: 22px; height: 22px; border: 3px solid #d5e1de; border-top-color: #1c6b5a; border-radius: 50%; animation: spin .8s linear infinite; } @keyframes spin { to { transform: rotate(360deg); } }
 @media (max-width: 800px) { .workspace { display: block; } .sidebar { display: flex; gap: 8px; padding: 12px 18px; overflow-x: auto; border-right: 0; border-bottom: 1px solid #dae4e1; } .sidebar .eyebrow, .sidebar-note { display: none; } .step { min-width: 120px; padding: 10px; border-left: 0; border-bottom: 2px solid transparent; } .step.active { border-bottom-color: #1c6b5a; } .content { padding: 35px 18px 55px; } .setup-grid { grid-template-columns: 1fr; } .page-heading { display: block; margin-bottom: 28px; } .status-chip { width: fit-content; margin-top: 18px; } .section-block, .interview-panel, .report-panel { padding: 22px; } }
 @media (max-width: 480px) { .auth-panel { padding: 28px 22px; } .topbar { padding: 0 18px; } .user-actions span { display: none; } .answer-actions { flex-direction: column-reverse; } .answer-actions button { width: 100%; } }

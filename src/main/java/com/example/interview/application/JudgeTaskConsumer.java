@@ -109,7 +109,7 @@ public class JudgeTaskConsumer {
 
     private void judgeWithTimeout(JudgeTask task) {
         Future<?> future = judgeExecutor.submit(() ->
-                workflow.judge(task.sessionId(), task.questionId(), task.answer(), task.followUp()));
+                workflow.judge(task.sessionId(), task.questionId(), task.answer(), task.followUp(), task.timedOut()));
         try {
             future.get(aiTimeoutSeconds, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
@@ -152,7 +152,7 @@ public class JudgeTaskConsumer {
         } else {
             publisher.retryLater(new JudgeTask(
                     task.sessionId(), task.questionId(), task.answer(),
-                    task.followUp(), task.retryCount() + 1));
+                    task.followUp(), task.timedOut(), task.retryCount() + 1));
         }
         channel.basicAck(tag, false);
     }

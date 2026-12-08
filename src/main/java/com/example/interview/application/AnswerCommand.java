@@ -19,7 +19,8 @@ public record AnswerCommand(
         // false=初次作答（候选人第一次回答原题），true=追问作答（候选人回答的是原题派生出的追问）。
         // 为什么放在命令对象里：追问不作为新题插入 interview_question，前端提交的 questionId
         // 仍是原题 ID，所以只能靠这个标记在落库、评分、状态机各环节区分两种作答。
-        boolean followUp
+        boolean followUp,
+        boolean timedOut
         // 新增结束
 ) {
 }

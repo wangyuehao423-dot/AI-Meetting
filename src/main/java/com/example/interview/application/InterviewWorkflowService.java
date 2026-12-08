@@ -102,7 +102,8 @@ public class InterviewWorkflowService {
                                 UUID questionId,
                                 String answer,
                                 // 从这里开始是修改的：新增 followUp 参数，用于区分初次作答与追问作答。
-                                boolean followUp
+                                boolean followUp,
+                                boolean timedOut
                                 // 修改结束
     )
     {
@@ -239,6 +240,16 @@ public class InterviewWorkflowService {
         // 评分已落库、状态已推进到 ASKING，接下来按分数选出追问策略。
         // decide 返回完整的追问计划（链名 + 等级 + 追问目标），
         // 其中链名既用于返回给调用方，也用于驱动下游的 LiteFlow 追问链。
+        if (timedOut || answer == null || answer.isBlank()) {
+            var askDone = machine.advance(moved.snapshot(), InterviewEvent.ASK_COMPLETED, UUID.randomUUID().toString());
+            if (askDone.changed()) {
+                snapshots.compareAndSet(moved.snapshot(), askDone.snapshot());
+            }
+            preGenerator.preGenerate(sessionId, answers.findSequenceNo(questionId) + 1);
+            return new WorkflowResult(score.score(), "NONE",
+                    askDone.changed() ? askDone.snapshot().state() : moved.snapshot().state(),
+                    score.feedback(), score.stale(), score.fencingToken(), false);
+        }
         var plan = followUps.decide((int) score.score());
 
         // 从这里开始是修改的：原来这里是同步调 followUpGeneration.generate(new FollowUpTask(...))，

@@ -66,8 +66,8 @@ public class JudgeTaskPublisher {
      * <p>返回即代表「已投递」，不代表「已评分」——接口立刻返回给用户，
      * 真正的 AI 调用在消费者那边跑。
      */
-    public void publish(UUID sessionId, UUID questionId, String answer, boolean followUp) {
-        send(RabbitConfig.JUDGE_QUEUE, new JudgeTask(sessionId, questionId, answer, followUp, 0));
+    public void publish(UUID sessionId, UUID questionId, String answer, boolean followUp, boolean timedOut) {
+        send(RabbitConfig.JUDGE_QUEUE, new JudgeTask(sessionId, questionId, answer, followUp, timedOut, 0));
     }
 
     /** 可重试失败：投延迟队列，TTL 到期后经死信交换机自动回主队列 */

@@ -9,7 +9,7 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   plugins: [react()],
   server: {
-    port: 5173,
+    port: 5400,
     proxy: {
       // REST 接口统一走 /api 前缀（与后端各 Controller 的 @RequestMapping 一致）。
       '/api': {

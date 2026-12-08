@@ -69,7 +69,8 @@ public class AnswerCommandService {
                         command.sessionId(),
                         command.questionId(),
                         command.answer(),
-                        true
+                        true,
+                        command.timedOut()
                 );
                 return;
             }
@@ -92,7 +93,8 @@ public class AnswerCommandService {
                 command.questionId(),
                 command.answer(),
                 // 从这里开始是修改的：初次作答路径末位传 false，评分写回 is_follow_up=0 那一行并推进主线。
-                false
+                false,
+                command.timedOut()
                 // 修改结束
         );
             // 从这里开始是新增的：触发下一题预生成。

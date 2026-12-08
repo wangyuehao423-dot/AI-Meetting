@@ -54,7 +54,8 @@ public class AnswerController {
             // 前端可能不传 followUp（老版本），此时 request.followUp() 为 null，
             // Boolean.TRUE.equals(...) 会把 null 安全地兜底成 false（按初次作答处理），
             // 既不会抛空指针，也不会把未传字段误判成追问。
-            Boolean.TRUE.equals(request.followUp())
+            Boolean.TRUE.equals(request.followUp()),
+            Boolean.TRUE.equals(request.timedOut())
             // 新增结束
         ));
     }

@@ -32,7 +32,8 @@ public record JudgeTask(
     String answer,
     // 从这里开始是新增的：追问标记插在 retryCount 之前，retryCount 仍保持末位，
     // 这样"重试次数永远是最后一个分量"的约定不变，阅读和调用时更不容易错位。
-    boolean followUp,
+        boolean followUp,
+        boolean timedOut,
     // 新增结束
     int retryCount
 ) {
