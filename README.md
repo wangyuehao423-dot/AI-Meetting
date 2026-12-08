@@ -24,12 +24,12 @@
 | 岗位匹配 | 计算简历与岗位的匹配度并给出差距分析 |
 | 题目生成 | 创建面试会话，初始化状态机与快照，AI 生成第一道题 |
 | 作答推进 | 文本作答（含超时提交 / 空答案），提交即返回，评分与下一题在异步链路上完成 |
-| 追问判断 | 评分后按分数走 LiteFlow 追问链，决定是否继续追问 |
+| 追问判断 | 评分后按分数选追问深度，交给追问状态图生成；生成后过质量闸门，不合格换角度重写 |
 | 面试结束 | 状态机收敛到结束态，异步生成综合报告，前端轮询后跳转报告页 |
 
 ## 技术栈
 
-**后端**：Java 17 · Spring Boot 3.3.5 · Spring AI 1.0.0-M6（OpenAI 兼容接口）· Spring AMQP（RabbitMQ 3.13）· LiteFlow 2.12.4 · MyBatis-Plus 3.5.12 · MySQL 8 · Redis · MongoDB · Nacos 2.4.2（配置中心）· Spring WebSocket（心跳保活）· JJWT 0.12.6 · Apache Tika 2.9.2
+**后端**：Java 17 · Spring Boot 3.3.5 · Spring AI 1.0.0-M6（OpenAI 兼容接口）· Spring AMQP（RabbitMQ 3.13）· LangGraph4j 1.9.3（追问状态图）· MyBatis-Plus 3.5.12 · MySQL 8 · Redis · MongoDB · Nacos 2.4.2（配置中心）· Spring WebSocket（心跳保活）· JJWT 0.12.6 · Apache Tika 2.9.2
 
 **前端**：React 18 · Vite 5 · 原生 WebSocket
 
@@ -53,9 +53,38 @@ Controller（application 包）
 - **评分 / 追问 / 报告三条异步链路走 RabbitMQ**：主队列 + 延迟重试队列（TTL 10 秒经 DLX 回主队列）+ 死信队列。手动 ack 保证"先落库再确认"，消费失败投延迟队列而不是 `nack(requeue=true)`——后者会让消息立刻回到队首形成热循环，几秒内把正在限流的 AI 接口打满三次。重试次数跟着消息体的 `retryCount` 走，超过 3 次转死信，留原文给人工排查。模型调用设 **10 秒连接、180 秒读超时**，避免慢调用占住消费线程把队列拖停，提交答案即刻返回。
 - **Singleflight + Fencing Token**：同一题并发生成时合并请求，抢占入口是 Redis Lua 脚本（原子"查-占-写"），超时后由接管者带更高 token 写回，旧 token 的结果直接丢弃，防止覆盖；Redis 整体不可用时退本地缓存与本地令牌兜底，链路降级但不中断。
 - **会话快照冷热分层**：Mongo Snapshot 是唯一事实来源，Redis 只做 30 分钟热缓存，未命中则懒加载回源 Mongo 并异步回填；写回走 CAS 保护，快照恢复路径幂等补偿，Redis 抖动期间会话仍能推进，不会丢上下文。
-- **LiteFlow 追问链**：3 条链（basic / normal / deep）共 5 个节点，其中 `loadQuestionContext`、`persistFollowUp` 两个公共节点被三条链复用，按上一题得分选链；策略写在 `src/main/resources/flow/interview.xml`，调整追问逻辑不用改 Java 代码。
+- **追问状态图**：`loadContext → selectStrategy → generate → qualityGate`，闸门判不合格就回到 `generate` 换角度重写，重写次数用尽转 `fallback` 用最保守口径再要一次，最后 `persist` 幂等落库。局部替换了原来的 LiteFlow 三条串行链——理由见下节。
 - **Prompt 托管在配置中心**：出题、评分、追问、报告、简历匹配五份规则托管在 Nacos（dataId `interview-skill-<name>.md`，group `INTERVIEW_SKILL`）。改完在 Nacos 控制台点"发布"，应用通过配置变更监听**秒级生效，不用重新编译打包部署**。Nacos 不可用时自动降级到 jar 内 `src/main/resources/skills/*.md` 打包版本，服务照常启动；新配置解析失败（比如正文被删空）会被**拒绝落地**并保留上一版，避免线上规则悄悄退化。
 - **规则版本可观测**：`GET /api/skills` 返回每份规则的内容指纹（version）、来源（nacos / classpath）和生效时间；`GET /api/skills/remote/status` 返回 Nacos 连接状态，用来快速判断"我改了为什么没生效"。
+
+## 追问为什么从规则链换成状态图
+
+原来的实现是三条 LiteFlow 串行链，`THEN(加载上下文, 生成追问, 落库)`，按分数选一条。它的问题不在于"看起来简单"，而在于**结构上少了一道关**：
+
+| 原来的链条 | 换成状态图之后 |
+| --- | --- |
+| 一次跑到底，模型吐什么就存什么 | 生成后过质量闸门，不合格换角度重写，最多两版 |
+| 不合格只能靠人工发现 | 三个廉价判据：空、过短、与原题字面重合度过高（bigram Jaccard > 0.75 说明它把原题复述了一遍） |
+| 重写次数用尽就没有退路 | 转 `fallback`，用"先确认核心概念"这种最不容易跑偏的口径再要一次，并强制接受 |
+| MQ 重投会重新调一次模型（`insertIfAbsent` 只挡住了重复写库） | 图的第一条边先查"这道题有没有追问"，有就直接结束，一次模型调用都不花 |
+
+现在的拓扑：
+
+```
+START → loadContext ─┬─(已有追问)→ END
+                     └─(没有)→ selectStrategy → generate → qualityGate ─┬─(合格)→ persist → END
+                                      ↑                                  ├─(不合格，还有次数)→ generate
+                                      └──────────────────────────────────┘
+                                                                         └─(次数用尽)→ fallback → persist
+```
+
+三个实现层面的坑，都踩过并写进注释了：
+
+- **State 的字段必须可序列化**。框架在每个节点输出处序列化一次状态，所以 `sessionId`/`questionId` 以字符串存放（UUID 本身可序列化，但通道默认值不能为 null，用空串占位更省事）。通道默认值为 null 会让每次 invoke 直接 NPE。
+- **不要靠检查点做幂等**。实测 `MemorySaver` + 同一 threadId 重复 invoke，节点照样全部重跑；幂等靠第一条边读库，一次索引查询比任何缓存都准。
+- **递归上限要按最坏路径算**。最坏是 `loadContext + selectStrategy + generate×2 + gate×2 + fallback + persist` = 8 个节点，框架还把边推进算一次迭代，所以给 16 而不是贴着 8。
+
+顺带删掉的东西：`liteflow-spring-boot-starter` 依赖、`src/main/resources/flow/interview.xml`、`FollowUpExecution`（只服务于规则链的上下文对象）、以及 `application.yml` 里的 `liteflow.rule-source`——留着会让人以为还有另一套编排在跑。
 
 ## 快速开始
 
@@ -151,7 +180,6 @@ src/main/java/com/example/interview/
 
 src/main/resources/
 ├── application.yml        # 全部配置都可通过环境变量覆盖
-├── flow/interview.xml     # LiteFlow 追问链规则
 └── skills/*.md            # 各环节 Prompt 与业务规则（Nacos 上的出厂版本 / 兜底副本）
 
 scripts/

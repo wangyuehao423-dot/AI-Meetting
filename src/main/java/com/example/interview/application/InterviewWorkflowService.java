@@ -55,10 +55,10 @@ public class InterviewWorkflowService {
     }
     public record WorkflowResult(
             double score,
-            // 追问策略链名，由 FollowUpDecisionService 根据分数选出：
-            // <60 基础追问、60-79 常规追问、>=80 深度追问。
-            // 追问模块创建前这里只是 boolean 占位，现在已经是真实的链名。
-            String chain,
+            // 追问策略档位，由 FollowUpDecisionService 根据分数选出：
+            // BASIC（<60）/ NORMAL（60-79）/ DEEP（>=80），超时未作答时为 "NONE"。
+            // 它只是给调用方看的标签，真正的执行在 FollowUpGraph 里。
+            String strategy,
             com.example.interview.domain.InterviewState state,
             String feedback,
             boolean stale,
@@ -130,7 +130,7 @@ public class InterviewWorkflowService {
             {
                 return new WorkflowResult(
                         persisted.score(),
-                        followUps.chooseChain(persisted.score().intValue()),
+                        followUps.chooseStrategy(persisted.score().intValue()),
                         // 只读当前快照状态用于返回，不做任何 CAS 写回。
                         snapshots.load(sessionId).state(),
                         persisted.feedback(),
@@ -144,7 +144,7 @@ public class InterviewWorkflowService {
             // 追问作答到此结束：不推进状态机、不写快照、不发布追问任务，直接返回本次评分。
             return new WorkflowResult(
                     score.score(),
-                    followUps.chooseChain((int) score.score()),
+                    followUps.chooseStrategy((int) score.score()),
                     snapshots.load(sessionId).state(),
                     score.feedback(),
                     score.stale(),
@@ -171,13 +171,13 @@ public class InterviewWorkflowService {
         if(persisted != null)
         {
             // 回放分支：分数、反馈、围栏令牌都取数据库里已保存的那一份。
-            // chain 用已保存的分数反推，保证回放结果和首次评分返回的追问链一致；
+            // strategy 用已保存的分数反推，保证回放结果和首次评分返回的档位一致；
             // 这一条没有真正生成过追问，所以无需再调用追问生成服务。
             return new WorkflowResult(
                     persisted.score(),           // 已保存的分数
-                    followUps.chooseChain(
+                    followUps.chooseStrategy(
                             persisted.score().intValue()
-                    ),                           // 用同一份分数反推追问链名
+                    ),                           // 用同一份分数反推追问策略档位
                     snapshots.load(sessionId)    // 当前快照状态
                             .state(),
                     persisted.feedback(),        // 已保存的反馈
@@ -238,8 +238,8 @@ public class InterviewWorkflowService {
         // 新增结束
 
         // 评分已落库、状态已推进到 ASKING，接下来按分数选出追问策略。
-        // decide 返回完整的追问计划（链名 + 等级 + 追问目标），
-        // 其中链名既用于返回给调用方，也用于驱动下游的 LiteFlow 追问链。
+        // decide 返回完整的追问计划（策略档位 + 等级 + 追问目标），
+        // 档位既返回给调用方，也决定下游 FollowUpGraph 用哪套口径生成。
         if (timedOut || answer == null || answer.isBlank()) {
             var askDone = machine.advance(moved.snapshot(), InterviewEvent.ASK_COMPLETED, UUID.randomUUID().toString());
             if (askDone.changed()) {
@@ -253,10 +253,10 @@ public class InterviewWorkflowService {
         var plan = followUps.decide((int) score.score());
 
         // 从这里开始是修改的：原来这里是同步调 followUpGeneration.generate(new FollowUpTask(...))，
-        // 会当场跑完整条 LiteFlow 追问链才返回，评分队列吞吐被追问 AI 拖死。
+        // 会当场跑完整条追问链才返回，评分队列吞吐被追问 AI 拖死。
         // 现在只把任务投进 RabbitMQ 的 interview.follow-up.queue 就返回，追问由独立消费者生成并落库。
         // 评分落库、状态推进之后才发布追问任务，任务只带三样东西：哪个会话、哪道题、多少分
-        // （走哪条链由消费端的 decide 再算一次，任务体保持最小）。
+        // （走哪档策略由消费端的 decide 再算一次，任务体保持最小）。
         // 顺序不能反：先发任务的话，消费者可能比评分落库更快到达，链上就会读到"还没有分数"的上下文。
         followUpPublisher.publish(
                 sessionId,
@@ -270,7 +270,7 @@ public class InterviewWorkflowService {
         // 它描述的是"评分这一步完成时的状态"，继续往下走由追问模块负责。
         return new WorkflowResult(
                 score.score(),
-                plan.chain(),
+                plan.strategy().name(),
                 moved.snapshot().state(),
                 score.feedback(),
                 score.stale(),

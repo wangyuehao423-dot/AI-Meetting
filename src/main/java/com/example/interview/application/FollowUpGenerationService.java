@@ -1,13 +1,10 @@
 package com.example.interview.application;
 
 import com.example.interview.ai.FollowUpDecisionService;
-import com.example.interview.ai.InterviewAiFacade;
-import com.example.interview.infrastructure.mysql.FollowUpExecution;
+import com.example.interview.ai.FollowUpGraph;
 import com.example.interview.infrastructure.mysql.QuestionEntity;
 import com.example.interview.infrastructure.mysql.QuestionMapper;
 import com.example.interview.infrastructure.singleflight.RedisSingleflight;
-import com.yomahub.liteflow.core.FlowExecutor;
-import com.yomahub.liteflow.flow.LiteflowResponse;
 import com.example.interview.domain.InterviewEvent;
 import com.example.interview.domain.InterviewSessionSnapshot;
 import com.example.interview.domain.InterviewSessionStateMachine;
@@ -24,16 +21,15 @@ public class FollowUpGenerationService {
 
     // ---- 依赖注入 ---- //
 
-    // 为什么需要这么多依赖（9 个）：
-    // 这个方法涉及追问决策、AI 调用、数据库写入、状态机推进、预生成触发
-    // 每个依赖对应一个独立的职责
+    // 依赖清单（7 个）：追问决策、追问状态图、快照、状态机、预生成、防重、题目表。
+    // 原来这里还直接持有 InterviewAiFacade 和 FollowUpRepository——改图之后
+    // 「调模型」和「落库」都搬进了图的节点，本类不再需要它们，一并删掉，
+    // 免得后来人以为这两件事在外面还各有一份实现。
     private final FollowUpDecisionService decisions;
-    private final InterviewAiFacade ai;
-    private final FollowUpRepository followUps;
+    private final FollowUpGraph followUpGraph;
     private final SessionSnapshotRepository snapshots;
     private final InterviewSessionStateMachine machine;
     private final NextQuestionPreGeneratorService preGenerator;
-    private final FlowExecutor flowExecutor;
     private final RedisSingleflight singleflight;
     private final QuestionMapper questions;
     // 从这里开始是新增的：日志对象，追问链失败但被兜底推进时留痕。
@@ -43,22 +39,18 @@ public class FollowUpGenerationService {
 
     public FollowUpGenerationService(
             FollowUpDecisionService decisions,
-            InterviewAiFacade ai,
-            FollowUpRepository followUps,
+            FollowUpGraph followUpGraph,
             SessionSnapshotRepository snapshots,
             InterviewSessionStateMachine machine,
             NextQuestionPreGeneratorService preGenerator,
-            FlowExecutor flowExecutor,
             RedisSingleflight singleflight,
             QuestionMapper questions
     ) {
         this.decisions = decisions;
-        this.ai = ai;
-        this.followUps = followUps;
+        this.followUpGraph = followUpGraph;
         this.snapshots = snapshots;
         this.machine = machine;
         this.preGenerator = preGenerator;
-        this.flowExecutor = flowExecutor;
         this.singleflight = singleflight;
         this.questions = questions;
     }
@@ -69,11 +61,11 @@ public class FollowUpGenerationService {
      * @param task 追问任务，包含会话 ID、题目 ID、评分和重试次数
      *
      * <p>工作流程：
-     * 1. 根据评分决定是否需要追问（FollowUpDecisionService.decide 输出三条链：
-     *    <60 走 followUpBasicChain、60-79 走 followUpNormalChain、>=80 走 followUpDeepChain；
-     *    若未来要支持"高分免追问"，可让 decide 返回 NONE，这里已预留该分支）
-     * 2. 如果需要，执行多节点追问链（含 Singleflight 防重保护），
-     *    persistFollowUp 节点负责把追问幂等写入 follow_up 表
+     * 1. 按评分定追问策略（{@link FollowUpDecisionService#decide}：
+     *    &lt;60 基础、60-79 常规、&gt;=80 深度）
+     * 2. 在 Singleflight 围栏内跑一次追问状态图
+     *    （加载 → 选策略 → 生成 → 质量闸门 → 不合格重写 → 落库），
+     *    落库由图的 persist 节点完成，不在本方法里再做一次
      * 3. 推进 ASK_COMPLETED 事件
      * 4. 触发下一题预生成
      */
@@ -95,28 +87,17 @@ public class FollowUpGenerationService {
         // 它失败绝不能把状态停死在 ASKING 让用户无限转圈——所以无论成败，
         // 最后都会把状态推进到 QUESTIONING（completeAndPreGenerate 会预生成下一题）。
         try {
-            // 第一步：根据评分决定追问策略
-            // FollowUpDecisionService.decide 根据分数段返回对应的追问链
-            // 如：<60 返回 "followUpBasicChain"（基础追问）
-            //     60-79 返回 "followUpNormalChain"（常规追问）
-            //     >=80 返回 "followUpDeepChain"（深度追问）
+            // 第一步：先把分数翻成策略档位。
+            // decide 是纯函数、不打库、不调模型，放在围栏外先算出来只是为了日志好读；
+            // 真正影响生成的是图里 selectStrategy 节点算的同一份结果。
             var plan = decisions.decide((int) task.score());
+            log.info("追问策略: sessionId={}, questionId={}, score={}, strategy={}",
+                    task.sessionId(), task.questionId(), (int) task.score(), plan.strategy());
 
-            // 第二步：如果不需要追问，直接推进状态并预生成下一题
-            if ("NONE".equalsIgnoreCase(plan.chain())) {
-                completeAndPreGenerate(task.sessionId(), task.questionId());
-                return;
-            }
-
-            // 第三步：需要追问，执行多节点追问链（含 Singleflight 防重）。
-            // 追问的生成与幂等落库都发生在链内：loadQuestionContext 加载原题与作答，
-            // 分数段生成节点产出正文，persistFollowUp 节点把结果幂等写入 follow_up 表。
-            // 它们落在同一个 fence 作用域内，不会"生成成功却在落库前崩溃"，
-            // 因此这里不再单独调 insertIfAbsent——落库由链上的 persistFollowUp 完成。
-            executeFollowUpWithSingleflight(
-                    task,
-                    plan
-            );
+            // 第二步：跑追问状态图（含 Singleflight 防重）。
+            // 加载原题/作答、生成正文、质量闸门、幂等落库全在图内，
+            // 它们落在同一个 fence 作用域里，不会"生成成功却在落库前崩溃"。
+            executeFollowUpWithSingleflight(task);
         } catch (Exception e) {
             // 追问链异常：记日志，仍继续推进状态，保证面试不被追问失败卡死。
             log.error(
@@ -219,21 +200,20 @@ public class FollowUpGenerationService {
     }
 
     /**
-     * 使用 Singleflight 保护执行追问链。
+     * 使用 Singleflight 保护追问状态图的执行。
      *
      * <p>RedisSingleflight 确保：
      * - 同一个 key（follow-up:{sessionId}:{questionId}）同时只有一个执行者
      * - 其他并发请求等待第一个请求的结果
      * - 通过 fence 机制防止"过时结果"被写入（类似 CAS 的版本号）
      *
+     * <p>为什么图外还要一层围栏：图内的检查点（checkpoint）只存在本进程内存里，
+     * 而 MQ 重投可能落到另一台消费者上，跨进程的互斥只能靠 Redis。
+     *
      * @param task 追问任务
-     * @param plan 追问计划（包含链名称、层级和目标）
-     * @return 生成的追问内容（已由链上 persistFollowUp 节点落库）
+     * @return 生成的追问内容（已由图内 persist 节点落库）
      */
-    private String executeFollowUpWithSingleflight(
-            FollowUpTask task,
-            FollowUpDecisionService.FollowUpPlan plan
-    ) {
+    private String executeFollowUpWithSingleflight(FollowUpTask task) {
         // 构建 Singleflight key
         // 为什么 key 包含 sessionId 和 questionId：
         // 确保同一个面试的同一道题只有一个追问在执行
@@ -243,48 +223,17 @@ public class FollowUpGenerationService {
                 + task.questionId();
 
         // 使用 Singleflight 执行（带 fence 保护）
-        // Duration.ofMinutes(2) 是超时时间
-        // AI 调用通常需要 10-30 秒，2 分钟的超时足够
+        // Duration.ofMinutes(2) 是超时时间：AI 调用通常 10~30 秒，
+        // 图里最多生成两版，2 分钟足够。
         var result = singleflight.executeFenced(
                 key,
                 java.time.Duration.ofMinutes(2),
-                () -> {
-                    // 这是实际执行追问链的 Lambda
-                    // 为什么用 Lambda 而不是方法引用：
-                    // executeFenced 需要 Supplier<T>，Lambda 可以传递上下文变量
-
-                    // 构建共享上下文：链首节点会进一步读取原题与作答并实例化内容。
-                    FollowUpExecution context =
-                            new FollowUpExecution();
-                    context.setSessionId(task.sessionId());
-                    context.setQuestionId(task.questionId());
-                    context.setScore((int) task.score());
-                    context.setObjective(plan.objective());
-                    // persistFollowUp 节点靠 level 写库（表里只有 level 列），
-                    // 必须与入参的追问等级一致。
-                    context.setLevel(plan.level());
-
-                    // 执行多节点 LiteFlow 追问链：loadQuestionContext → 生成 → persistFollowUp
-                    // 整条链（加载原题/作答、生成正文、幂等落库）都发生在这个 fence 作用域内，
-                    // 因此不会出现"生成成功却在落库前崩溃"导致这次追问白跑。
-                    LiteflowResponse response =
-                            flowExecutor.execute2Resp(
-                                    plan.chain(),     // 链名称，如 "followUpDeepChain"
-                                    task.sessionId().toString(),  // 请求 ID
-                                    context          // 上下文数据
-                            );
-
-                    // 检查执行结果
-                    if (!response.isSuccess()
-                            || context.getContent() == null
-                            || context.getContent().isBlank()) {
-                        // LiteFlow 执行失败或内容为空，抛出异常触发重试
-                        throw new IllegalStateException(
-                                "follow-up LiteFlow result is empty"
-                        );
-                    }
-                    return context.getContent();
-                }
+                // 跑图：加载上下文 → 选策略 → 生成 → 质量闸门 →（不合格换角度重写）→ 落库。
+                // 落库也发生在图内，所以不存在"生成成功却在落库前崩溃"导致这次追问白跑。
+                () -> followUpGraph.generate(
+                        task.sessionId(),
+                        task.questionId(),
+                        (int) task.score())
         );
 
         // 检查 fence 是否通过

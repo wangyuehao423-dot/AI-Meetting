@@ -24,7 +24,7 @@ public class InterviewController
     private final InterviewSessionStateMachine machine;
     private final InterviewPreparationAsyncService preparationTasks;
     // 从这里开始是新增的：追问仓储。用来回答"刚才这道题有没有追问要答"。
-    // 追问是异步生成的（评分 → 追问裁决 → LiteFlow 链落库），前端提交完原题答案、
+    // 追问是异步生成的（评分 → 策略裁决 → 状态图生成并落库），前端提交完原题答案、
     // 等到状态回到 QUESTIONING 时追问已经落库，这里就是那条链路在前端的唯一出口。
     private final FollowUpRepository followUps;
     // 从这里开始是新增的：会话恢复服务。用来在重连时把中断的异步步骤幂等补跑，

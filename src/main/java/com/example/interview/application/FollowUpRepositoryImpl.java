@@ -37,7 +37,7 @@ public class FollowUpRepositoryImpl implements FollowUpRepository {
         entity.setContent(content);
         // 只写表里真实存在的列：interview_follow_up 没有 chain 列，
         // 追问等级存在 level 列（NOT NULL，必须赋值）；
-        // LiteFlow 链名只留在 FollowUpExecution 上下文里，不入库。
+        // 追问策略档位只留在状态图的 State 里，不入库（level 列存的是中文等级）。
         entity.setLevel(level);
         // 整个方法里唯一的写库动作；即便并发插入漏过上面的先查，也会被唯一索引兜住。
         followUps.insert(entity);

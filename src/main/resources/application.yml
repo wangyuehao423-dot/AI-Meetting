@@ -138,15 +138,6 @@ interview:
     # 与 spring.ai.openai.chat.options.model 保持一致，防止两处模型配置不一致
     model: ${INTERVIEW_AI_MODEL:glm-5.3-flash}
 
-# 从这里开始是新增的：LiteFlow 规则文件位置。
-# 规则文件放在 src/main/resources/flow/interview.xml，打包后就在 classpath 的 flow/ 目录下，
-# 所以这里用目录通配符把整个 flow/ 扫进来，以后往 flow/ 下加链不用再改本配置。
-# 不配这一段，LiteFlow 只会去自己的默认位置找规则，结果就是"一条链都没加载"，
-# XML 写得再对也白搭（追问链会直接抛 chain not found）。
-liteflow:
-  rule-source: flow/*.xml
-# 新增结束
-
 # 日志编码：显式钉成 UTF-8。
 # 不配的话 logback 跟随系统默认编码，中文 Windows 下是 GBK——日志里的中文写进文件后
 # 用任何 UTF-8 工具看都是乱码（grep 中文关键字一条都匹配不到），

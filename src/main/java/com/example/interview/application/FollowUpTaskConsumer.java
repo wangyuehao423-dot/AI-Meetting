@@ -22,7 +22,7 @@ import java.util.concurrent.TimeoutException;
  * 追问消费者：RabbitMQ 手动 ack + AI 调用超时 + 延迟重试 + 死信。
  *
  * <h3>主链路</h3>
- * 收到消息 → 调追问生成服务（决策 → 跑 LiteFlow 链 → 幂等落库 → 推进状态）→ {@code basic.ack}。
+ * 收到消息 → 调追问生成服务（决策 → 跑追问状态图 → 幂等落库 → 推进状态）→ {@code basic.ack}。
  * ack 在业务成功之后：中途崩溃 → 消息没确认 → broker 自动 requeue 给其他消费者。
  *
  * <h3>为什么还要单独加超时</h3>

@@ -26,7 +26,7 @@ public class FollowUpEntity {
     /** 追问等级：基础追问 / 常规追问 / 深度追问。用于前端区分展示样式。 */
     private String level;
 
-    // 从这里开始是修改的：链名只留在 LiteFlow 上下文里，不落库。
+    // 从这里开始是修改的：策略档位只留在状态图的 State 里，不落库。
     // interview_follow_up 表里没有 chain 列（真实列是 id / session_id / question_id /
     // score / level / content / created_at），而 MyBatis-Plus 默认会把实体的每个字段
     // 都当成一列拼进 SQL。不标 exist = false 的话，selectOne / selectList 会生成

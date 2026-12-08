@@ -367,14 +367,14 @@ public String generateFollowUpText(
     /**
      * 生成追问内容。
      *
-     * 为什么不做去重与围栏：去重（Singleflight）和防过期（Fencing Token）由追问链的入口
+     * 为什么不做去重与围栏：去重（Singleflight）和防过期（Fencing Token）由追问入口
      * FollowUpGenerationService.executeFollowUpWithSingleflight 统一负责，门面只做
      * "拼提示词 → 调模型 → 校验非空"这一件事，职责不重叠。
      *
      * @param sessionId  面试会话 ID
      * @param questionId 题目 ID
      * @param score      当前题的评分，模型据此拿捏追问强度
-     * @param plan       追问计划（链名、等级、追问目标）
+     * @param plan       追问计划（策略档位、等级、追问目标）
      * @return 生成的追问正文，纯文本，不含 JSON 包裹
      */
     public String generateFollowUp(
@@ -383,7 +383,7 @@ public String generateFollowUpText(
             double score,
             FollowUpDecisionService.FollowUpPlan plan
     ) {
-        // 用文本块把计划拼进提示词：chain 让模型知道本题走哪套策略，objective 是不跑偏的锚点；
+        // 用文本块把计划拼进提示词：strategy 让模型知道本题挖多深，objective 是不跑偏的锚点；
         // 明确"只返回正文"，省掉出库前再剥一层 JSON 的解析代码。
         return chat("""
                 你是一名技术面试官。
@@ -392,13 +392,13 @@ public String generateFollowUpText(
                 sessionId：%s
                 questionId：%s
                 score：%s
-                chain：%s
+                strategy：%s
                 objective：%s
                 """.formatted(
                 sessionId,
                 questionId,
                 score,
-                plan.chain(),       // 追问策略链名称，与 interview.xml 的 <chain name> 一致
+                plan.strategy(),    // BASIC / NORMAL / DEEP，决定追问挖多深
                 plan.objective()    // 字段名是 objective 不是 target，写错编译不过
         )).trim();   // 抹掉首尾空白，避免把换行/空格当成追问正文存进库
     }
