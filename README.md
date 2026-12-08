@@ -10,15 +10,15 @@
 | 简历上传解析 | Apache Tika 解析 PDF/Word，AI 提取技能与项目经历 |
 | 岗位匹配 | 计算简历与岗位的匹配度并给出差距分析 |
 | 题目生成 | 创建面试会话，初始化状态机与快照，AI 生成第一道题 |
-| 作答推进 | 文本答题或阿里云 NLS 实时语音转写，提交后异步评分并取下一题 |
+| 作答推进 | 文本作答（含超时提交 / 空答案），提交即返回，评分与下一题在异步链路上完成 |
 | 追问判断 | 评分后按分数走 LiteFlow 追问链，决定是否继续追问 |
 | 面试结束 | 状态机收敛到结束态，异步生成综合报告，前端轮询后跳转报告页 |
 
 ## 技术栈
 
-**后端**：Java 17 · Spring Boot 3.3.5 · Spring AI 1.0.0-M6（OpenAI 兼容接口）· Spring AMQP（RabbitMQ 3.13）· LiteFlow 2.12.4 · MyBatis-Plus 3.5.12 · MySQL 8 · Redis · MongoDB · Nacos 2.4.2（配置中心）· Spring WebSocket · JJWT 0.12.6 · Apache Tika 2.9.2 · 阿里云 NLS 实时语音识别
+**后端**：Java 17 · Spring Boot 3.3.5 · Spring AI 1.0.0-M6（OpenAI 兼容接口）· Spring AMQP（RabbitMQ 3.13）· LiteFlow 2.12.4 · MyBatis-Plus 3.5.12 · MySQL 8 · Redis · MongoDB · Nacos 2.4.2（配置中心）· Spring WebSocket（心跳保活）· JJWT 0.12.6 · Apache Tika 2.9.2
 
-**前端**：React 18 · Vite 5 · 原生 WebSocket · 浏览器 Media API（麦克风采集）
+**前端**：React 18 · Vite 5 · 原生 WebSocket
 
 **基础设施**：Docker Compose（MySQL / Redis / MongoDB / RabbitMQ / Nacos）
 
@@ -36,10 +36,11 @@ Controller（application 包）
 
 几个值得一看的设计：
 
-- **面试状态机**：会话状态与事件解耦，非法转移直接拒绝，避免"跳步提交答案"。
-- **评分 / 追问 / 报告三条异步链路走 RabbitMQ**：主队列 + 延迟重试队列（TTL 10 秒经 DLX 回主队列）+ 死信队列。手动 ack 保证"先落库再确认"，消费失败投延迟队列而不是 `nack(requeue=true)`——后者会让消息立刻回到队首形成热循环，几秒内把正在限流的 AI 接口打满三次。重试次数跟着消息体的 `retryCount` 走，超过 3 次转死信，留原文给人工排查。
-- **Singleflight + Fencing Token**：同一题并发生成时合并请求，超时后由接管者带更高 token 写回，防止旧结果覆盖新结果。
-- **LiteFlow 追问链**：追问策略写在 `src/main/resources/flow/interview.xml`，调整追问逻辑不用改 Java 代码。
+- **面试状态机**：7 个状态、9 个事件（`EnumMap` 驱动的转移表），状态与事件解耦，非法转移直接拒绝，避免"跳步提交答案"。
+- **评分 / 追问 / 报告三条异步链路走 RabbitMQ**：主队列 + 延迟重试队列（TTL 10 秒经 DLX 回主队列）+ 死信队列。手动 ack 保证"先落库再确认"，消费失败投延迟队列而不是 `nack(requeue=true)`——后者会让消息立刻回到队首形成热循环，几秒内把正在限流的 AI 接口打满三次。重试次数跟着消息体的 `retryCount` 走，超过 3 次转死信，留原文给人工排查。模型调用设 **10 秒连接、180 秒读超时**，避免慢调用占住消费线程把队列拖停，提交答案即刻返回。
+- **Singleflight + Fencing Token**：同一题并发生成时合并请求，抢占入口是 Redis Lua 脚本（原子"查-占-写"），超时后由接管者带更高 token 写回，旧 token 的结果直接丢弃，防止覆盖；Redis 整体不可用时退本地缓存与本地令牌兜底，链路降级但不中断。
+- **会话快照冷热分层**：Mongo Snapshot 是唯一事实来源，Redis 只做 30 分钟热缓存，未命中则懒加载回源 Mongo 并异步回填；写回走 CAS 保护，快照恢复路径幂等补偿，Redis 抖动期间会话仍能推进，不会丢上下文。
+- **LiteFlow 追问链**：3 条链（basic / normal / deep）共 5 个节点，其中 `loadQuestionContext`、`persistFollowUp` 两个公共节点被三条链复用，按上一题得分选链；策略写在 `src/main/resources/flow/interview.xml`，调整追问逻辑不用改 Java 代码。
 - **Prompt 托管在配置中心**：出题、评分、追问、报告、简历匹配五份规则托管在 Nacos（dataId `interview-skill-<name>.md`，group `INTERVIEW_SKILL`）。改完在 Nacos 控制台点"发布"，应用通过配置变更监听**秒级生效，不用重新编译打包部署**。Nacos 不可用时自动降级到 jar 内 `src/main/resources/skills/*.md` 打包版本，服务照常启动；新配置解析失败（比如正文被删空）会被**拒绝落地**并保留上一版，避免线上规则悄悄退化。
 - **规则版本可观测**：`GET /api/skills` 返回每份规则的内容指纹（version）、来源（nacos / classpath）和生效时间；`GET /api/skills/remote/status` 返回 Nacos 连接状态，用来快速判断"我改了为什么没生效"。
 
@@ -84,14 +85,6 @@ INTERVIEW_AI_API_KEY=replace-with-your-api-key
 INTERVIEW_AI_MODEL=glm-5.3-flash
 ```
 
-语音转写还需要阿里云 NLS 的三项配置（不配则只能文字答题）：
-
-```bash
-ALIYUN_NLS_APP_KEY=...
-ALIYUN_NLS_ACCESS_KEY_ID=...
-ALIYUN_NLS_ACCESS_KEY_SECRET=...
-```
-
 ### 3. 把提示词发布到 Nacos（首次运行做一次）
 
 ```powershell
@@ -128,7 +121,8 @@ npm install
 npm run dev
 ```
 
-打开 `http://localhost:5173`。Vite 已把 `/api` 代理到 `18080`、`/ws` 代理到 `ws://localhost:18080`。
+打开 `http://localhost:5400`。Vite 已把 `/api` 代理到 `18080`、`/ws` 代理到 `ws://localhost:18080`。
+（端口用 5400 而不是 Vite 默认的 5173：5173 落在 Windows 的保留端口段 5155–5254 里，启动时会直接 `EACCES`。）
 
 ## 目录结构
 
@@ -140,7 +134,7 @@ src/main/java/com/example/interview/
 ├── domain/                # 面试状态、事件、状态机、领域快照
 ├── infrastructure/        # mysql / lock / snapshot / singleflight
 ├── skill/                 # 业务规则：Nacos 拉取 + 变更监听 + 注册表（classpath 兜底）
-└── websocket/             # 阿里云 NLS 实时转写与 WebSocket 通道
+└── websocket/             # 面试会话 WebSocket 心跳通道（10s ping/pong 保活）
 
 src/main/resources/
 ├── application.yml        # 全部配置都可通过环境变量覆盖
